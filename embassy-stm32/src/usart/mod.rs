@@ -800,7 +800,10 @@ impl<'d> UartRx<'d, Async> {
         // clear ORE flag just before enabling DMA Rx Request: can be mandatory for the second transfer
         if !self.detect_previous_overrun {
             let sr = sr(r).read();
-            // This read also clears the error and idle interrupt flags on v1.
+            // This read also clears the error and idle interrupt flags on v1. On v2+ flags are
+            // cleared via ICR, and the read would discard the first byte of the next burst if it
+            // arrived before DMA was re-armed.
+            #[cfg(usart_v1)]
             unsafe { rdr(r).read_volatile() };
             clear_interrupt_flags(r, sr);
         }
@@ -857,7 +860,10 @@ impl<'d> UartRx<'d, Async> {
         if enable_idle_line_detection {
             // clear idle flag
             let sr = sr(r).read();
-            // This read also clears the error and idle interrupt flags on v1.
+            // On v1 this read clears the error and idle interrupt flags. On v2+ the flags are
+            // cleared via ICR, and reading RDR would discard a byte already received by the
+            // freshly armed DMA transfer.
+            #[cfg(usart_v1)]
             unsafe { rdr(r).read_volatile() };
             clear_interrupt_flags(r, sr);
 
@@ -876,7 +882,9 @@ impl<'d> UartRx<'d, Async> {
 
             let sr = sr(r).read();
 
-            // This read also clears the error and idle interrupt flags on v1.
+            // This read also clears the error and idle interrupt flags on v1. Skipped on v2+
+            // where it would steal received bytes from the DMA on every poll.
+            #[cfg(usart_v1)]
             unsafe { rdr(r).read_volatile() };
             clear_interrupt_flags(r, sr);
 
@@ -924,9 +932,19 @@ impl<'d> UartRx<'d, Async> {
             Either::Left(((), _)) => Ok(ReadCompletionEvent::DmaCompleted),
 
             // Idle line detected first
-            Either::Right((Ok(()), transfer)) => Ok(ReadCompletionEvent::Idle(
-                buffer_len - transfer.get_remaining_transfers() as usize,
-            )),
+            Either::Right((Ok(()), mut transfer)) => {
+                // Stop DMA requests and wait for the channel to halt before sampling the
+                // remaining count. Otherwise a byte arriving in between is written into this
+                // buffer past the reported length and lost. With DMAR cleared, late bytes stay
+                // in the USART FIFO / RDR for the next read.
+                r.cr3().modify(|w| w.set_dmar(false));
+                transfer.request_reset();
+                while transfer.is_running() {}
+                compiler_fence(Ordering::SeqCst);
+                Ok(ReadCompletionEvent::Idle(
+                    buffer_len - transfer.get_remaining_transfers() as usize,
+                ))
+            }
 
             // error occurred
             Either::Right((Err(e), _)) => Err(e),
