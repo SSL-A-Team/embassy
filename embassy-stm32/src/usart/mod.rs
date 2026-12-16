@@ -1377,9 +1377,19 @@ impl<'d> UartRx<'d, Async> {
             Either::First(()) => Ok(ReadCompletionEvent::DmaCompleted),
 
             // Idle line detected first
-            Either::Second(Ok(())) => Ok(ReadCompletionEvent::Idle(
-                buffer_len - transfer.get_remaining_transfers() as usize,
-            )),
+            Either::Second(Ok(())) => {
+                // Stop DMA requests and halt the channel before sampling the remaining count.
+                // Otherwise a byte arriving in between is written into the buffer past the
+                // reported length and lost. With DMAR cleared, late bytes stay in the USART
+                // for the next read.
+                r.cr3().clear_bits(|w| w.set_dmar(false));
+                transfer.request_pause();
+                while transfer.is_running() {}
+                compiler_fence(Ordering::SeqCst);
+                Ok(ReadCompletionEvent::Idle(
+                    buffer_len - transfer.get_remaining_transfers() as usize,
+                ))
+            }
 
             // error occurred
             Either::Second(Err(e)) => Err(e),
